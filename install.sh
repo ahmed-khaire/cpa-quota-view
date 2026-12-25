@@ -8,7 +8,7 @@ UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 mkdir -p "$ICON_DIR" "$APP_DIR" "$UNIT_DIR"
 
-cp "$REPO_DIR"/icons/qv-*-symbolic.svg "$ICON_DIR/"
+cp "$REPO_DIR"/icons/qv-*.svg "$ICON_DIR/"
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" || true
 fi

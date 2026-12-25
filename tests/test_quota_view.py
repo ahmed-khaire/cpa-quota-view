@@ -196,6 +196,60 @@ class QuotaViewTests(unittest.TestCase):
         self.assertIn("error", events[2][1])
         self.assertEqual(state["windows"]["claude:a@example.com:7 days"], 85.0)
 
+    def test_expiring_resets(self):
+        now = datetime(2026, 12, 24, 8, 0, tzinfo=timezone.utc)
+        soon, later = "2026-12-25T07:59:00+00:00", "2027-03-09T07:59:00+00:00"
+
+        def notices(*expiries):
+            acct = {"provider": "claude", "label": "a@example.com", "reset_expiries": expiries}
+            return qv.expiring_resets([acct], now)
+
+        got = notices((soon, 1), (soon, 1), (later, 1))
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][0], "2 unused Claude resets expire in 23h 59m")
+        self.assertIn("a@example.com · ", got[0][1])
+        self.assertIn("1 unused Claude reset expires", notices((soon, 1))[0][0])
+        self.assertEqual(notices((soon, 0)), [])
+        self.assertEqual(notices(("2026-12-25T08:01:00+00:00", 1)), [])
+        self.assertEqual(notices(("2026-12-24T07:59:00+00:00", 1)), [])
+        self.assertEqual(notices((None, 1)), [])
+
+    def test_account_usage(self):
+        t1, t2 = "2026-12-26T04:00:00+00:00", "2026-12-29T05:00:00+00:00"
+
+        def usage(provider, *rows, status="active"):
+            return qv.account_usage({"provider": provider, "status": status, "rows": rows})
+
+        u = usage("claude", ("5 hours", 10.0, None, ""), ("7 days", 61.0, t1, ""), ("7 days Fable", 100.0, t1, ""))
+        self.assertEqual((u["main"][0], u["second"][0], u["ready"]), ("7 days", "7 days Fable", True))
+        self.assertIsNone(u["back_at"])
+        u = usage("claude", ("5 hours", 100.0, t1, ""), ("7 days", 100.0, t2, ""), ("Extra credits", 5.0, None, ""))
+        self.assertEqual((u["ready"], u["second"], u["back_at"].day), (False, None, 29))
+        u = usage("antigravity", ("Claude / GPT", 0.0, t2, ""), ("Gemini Pro", 100.0, t1, ""))
+        self.assertEqual((u["main"][0], u["ready"]), ("Claude / GPT", True))
+        u = usage("antigravity", ("Claude / GPT", 100.0, t2, ""), ("Gemini Pro", 100.0, t1, ""))
+        self.assertEqual((u["ready"], u["back_at"].day), (False, 26))
+        self.assertEqual(usage("codex", ("7 days", 100.0, 1798345768, ""))["back_at"].year, 2026)
+        self.assertFalse(usage("claude", ("7 days", 5.0, t1, ""), status="unavailable")["ready"])
+        u = usage("xai", ("Monthly", None, t1, "no monthly limit"))
+        self.assertEqual((u["main"], u["ready"]), (None, False))
+
+    def test_short_labels(self):
+        labels = ["ahmed@a.com", "ahmed@b.com", "info@a.com", "CLIProxyAPI"]
+        got = qv.short_labels([{"label": x} for x in labels])
+        self.assertEqual(list(got.values()), ["ahmed@a.com", "ahmed@b.com", "info", "CLIProxyAPI"])
+
+    def test_fetch_one_records_reset_expiries(self):
+        ends = "2026-12-25T07:59:00+00:00"
+        body = {"cedar_ember": {"grants": [{"id": "g", "resets_left": 1, "ends_at": ends}]}}
+        with mock.patch.object(qv, "api_call", return_value=body):
+            acct = qv._fetch_one("k", {"provider": "claude", "email": "a@example.com", "auth_index": "1"})
+        self.assertEqual(acct["reset_expiries"], [(ends, 1)])
+        credits = {"credits": [{"status": "available", "expires_at": ends}, {"status": "used", "expires_at": ends}]}
+        with mock.patch.object(qv, "api_call", side_effect=[{}, credits]):
+            acct = qv._fetch_one("k", {"provider": "codex", "email": "b@example.com", "auth_index": "2"})
+        self.assertEqual(acct["reset_expiries"], [(ends, 1)])
+
     def test_short_waybar_filter_and_cache_roundtrip(self):
         accounts = [
             {

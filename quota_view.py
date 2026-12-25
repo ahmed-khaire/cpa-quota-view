@@ -44,6 +44,7 @@ CONTROL_SOCK = os.path.join(RUNTIME_DIR, "quota-view.sock")
 DEFAULT_BASE = "http://127.0.0.1:8317"
 DEFAULT_REFRESH_SEC = 300  # providers rate-limit usage endpoints; 5 min is plenty
 DEFAULT_THRESHOLDS = [80, 100]
+RESET_EXPIRY_NOTICE_SEC = 24 * 3600
 USER_AGENT = "cpa-quota-view/2.1"
 
 HEADERS = {
@@ -694,6 +695,11 @@ def _fetch_one(key, f):
                 acct["resets_expire"] = exp_str
                 if reset_details:
                     acct["resets_details"] = reset_details
+                acct["reset_expiries"] = [
+                    (g.get("ends_at"), int(g.get("resets_left") or 0))
+                    for g in body["cedar_ember"]["grants"]
+                    if isinstance(g, dict)
+                ]
         if provider == "codex":  # manual "full reset" credits; only Codex offers these
             try:
                 cr = api_call(
@@ -706,6 +712,7 @@ def _fetch_one(key, f):
                 acct["resets"] = len(avail)
                 exp = min((c.get("expires_at") for c in avail if c.get("expires_at")), default=None)
                 acct["resets_expire"] = when(exp)[0] if exp else ""
+                acct["reset_expiries"] = [(c.get("expires_at"), 1) for c in avail]
             except Exception:
                 pass
     except Exception as e:
@@ -909,6 +916,74 @@ def compute_notifications(prev_state, accounts, thresholds=None):
     return events, {"windows": new_win, "errors": new_err}
 
 
+def expiring_resets(accounts, now=None):
+    """Return [(text, account and local time)] for unused manual resets expiring within a day.
+
+    Resets on one account that expire together share one entry.
+    """
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for a in accounts:
+        left_by_expiry = {}
+        for expires, left in a.get("reset_expiries") or []:
+            if expires and left > 0:
+                left_by_expiry[expires] = left_by_expiry.get(expires, 0) + left
+        for expires, left in left_by_expiry.items():
+            dt = _parse_iso_ts(expires)
+            if not dt or not 0 < (dt - now).total_seconds() <= RESET_EXPIRY_NOTICE_SEC:
+                continue
+            rel, local = when(expires, now)
+            what = f"{NAMES.get(a['provider'], a['provider'])} " + ("reset expires" if left == 1 else "resets expire")
+            out.append((f"{left} unused {what} {rel}", f"{a['label']} · {local}"))
+    return out
+
+
+def account_usage(a):
+    """Reduce an account's windows to what the panel shows.
+
+    Returns {main, second, ready, back_at}: main/second are rows or None, back_at is when a full
+    account opens again.
+    """
+    metered = [r for r in a["rows"] if r[1] is not None and r[0] != "Extra credits"]
+    if a["provider"] in ("antigravity", "gemini-cli"):
+        # Separate pools per model family: usable while any pool has room.
+        open_pools = [r for r in metered if r[1] < 100]
+        full = [] if open_pools else metered
+        main = max(open_pools or metered, key=lambda r: r[1], default=None)
+        others = [r for r in metered if r is not main]
+    else:
+        shared = [r for r in metered if r[0] in ("5 hours", "7 days")] or metered
+        full = [r for r in shared if r[1] >= 100]
+        main = max(shared, key=lambda r: r[1], default=None)
+        others = [r for r in metered if r not in shared]
+    resets = [(t, r) for t, r in ((_reset_time(r[2]), r) for r in full) if t]
+    if resets:
+        # Pools reopen one by one; shared windows must all reset first.
+        pick = min if a["provider"] in ("antigravity", "gemini-cli") else max
+        back_at, main = pick(resets, key=lambda x: x[0])
+    else:
+        back_at = None
+    return {
+        "main": main,
+        "second": max(others, key=lambda r: r[1], default=None),
+        "ready": main is not None and not full and a.get("status") != "unavailable",
+        "back_at": back_at,
+    }
+
+
+def _reset_time(ts):
+    if isinstance(ts, (int, float)) or str(ts or "").isdigit():
+        return datetime.fromtimestamp(int(ts), timezone.utc)
+    return _parse_iso_ts(ts)
+
+
+def short_labels(accounts):
+    """Return {label: short name}: the part before @, or the full label where that is ambiguous."""
+    short = {a["label"]: a["label"].split("@")[0] for a in accounts}
+    taken = list(short.values())
+    return {label: name if taken.count(name) == 1 else label for label, name in short.items()}
+
+
 def load_notify_state():
     try:
         with open(NOTIFY_STATE, encoding="utf-8") as fh:
@@ -1076,6 +1151,29 @@ def run_gui(start_panel=False, pin=False):
     os.makedirs(CACHE_DIR, exist_ok=True)
     colors = {"ok": (0.18, 0.64, 0.31), "warn": (0.75, 0.53, 0.0), "hot": (0.81, 0.13, 0.18)}
 
+    palettes = {
+        False: {
+            "fg": "#1c2230", "mut": "#5a6478", "panel": "#ffffff", "raise": "#f5f7fa", "line": "#e3e7ee",
+            "track": "#e4e8ef", "tile": "#1c2230", "tilefg": "#ffffff", "claude": "#fbeee8", "blue": "#eaf1ff",
+            "ring": "rgba(20,30,50,0.13)", "shadow": "rgba(20,30,50,0.16)",
+            "okbg": "#e3f5ec", "oktx": "#14734a", "warnbg": "#fdf2d9", "warntx": "#855600",
+            "hotbg": "#fde8ea", "hottx": "#b02231",
+            "ok": ("#1f9d61", "#54c98d"), "warn": ("#b87900", "#f0b429"), "hot": ("#cf2f3f", "#f2697a"),
+        },
+        True: {
+            "fg": "#eceff5", "mut": "#9aa5b8", "panel": "#1e232d", "raise": "#272d39", "line": "#313947",
+            "track": "#38404f", "tile": "#eceff5", "tilefg": "#1c2230", "claude": "#3a2a24", "blue": "#222f48",
+            "ring": "rgba(255,255,255,0.13)", "shadow": "rgba(0,0,0,0.40)",
+            "okbg": "#1b3a2d", "oktx": "#7fe0b0", "warnbg": "#3f321a", "warntx": "#ffd27a",
+            "hotbg": "#452229", "hottx": "#ffa3ad",
+            "ok": ("#2fb374", "#6fdca6"), "warn": ("#dc9a1c", "#ffce5c"), "hot": ("#e5495a", "#ff8b98"),
+        },
+    }
+    pal = dict(palettes[False])
+
+    def rgb(hex_color):
+        return tuple(int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
     def level(pct):
         return "hot" if pct >= 80 else "warn" if pct >= 50 else "ok"
 
@@ -1087,13 +1185,17 @@ def run_gui(start_panel=False, pin=False):
         cr.close_path()
 
     def draw_bar(cr, x, y, w, h, pct):
-        cr.set_source_rgba(0.5, 0.5, 0.5, 0.25)
+        cr.set_source_rgb(*rgb(pal["track"]))
         pill(cr, x, y, w, h)
         cr.fill()
-        if pct is not None:
-            cr.set_source_rgb(*colors[level(pct)])
-            pill(cr, x, y, max(h, w * min(pct, 100) / 100), h)
-            cr.fill()
+        fill = max(h, w * min(pct, 100) / 100)
+        start, end = pal[level(pct)]
+        grad = cairo.LinearGradient(x, 0, x + fill, 0)
+        grad.add_color_stop_rgb(0, *rgb(start))
+        grad.add_color_stop_rgb(1, *rgb(end))
+        cr.set_source(grad)
+        pill(cr, x, y, fill, h)
+        cr.fill()
 
     def tray_icon(accounts):
         """The icon *is* the data: one vertical bar per provider, its worst window."""
@@ -1124,6 +1226,54 @@ def run_gui(start_panel=False, pin=False):
         os.replace(tmp_path, path)
         return path
 
+    PANEL_CSS = """
+    .qv { background-color: transparent; color: $fg; }
+    .qv-frame { background-color: $panel; border: 1px solid $line; }
+    .qv-frame.floating { border: none; border-radius: 14px;
+                         box-shadow: 0 0 0 1px $ring, 0 1px 3px $shadow, 0 5px 14px $shadow; }
+    .qv-frame.floating .qv-top { border-radius: 14px 14px 0 0; }
+    .qv-sum { background-color: $raise; padding: 12px 14px; }
+    .qv-sum-title { font-weight: 700; font-size: 1.15em; }
+    .qv-notice { background-color: $warnbg; color: $warntx; padding: 10px 14px; }
+    .qv-group { padding: 10px 8px 6px 8px; border-top: 1px solid $line; }
+    .qv-other { padding: 8px 14px; border-top: 1px solid $line; }
+    .qv-foot { padding: 4px 8px 4px 14px; border-top: 1px solid $line; }
+    .qv-strong { font-weight: 600; }
+    .qv-group-head { padding: 0 6px; }
+    .qv-row { padding: 2px 6px; }
+    .qv-click { border-radius: 8px; }
+    .qv-click:hover { background-color: $raise; }
+    .qv-details { background-color: $raise; border-radius: 8px; padding: 8px 10px; margin: 2px 0 6px 0; }
+    .qv-expand { padding: 0; min-height: 24px; min-width: 20px; color: $mut; }
+    .qv-name { font-weight: 500; font-size: 0.95em; }
+    .qv-meta { color: $mut; font-size: 0.86em; }
+    .qv-value { font-weight: 600; font-size: 0.95em; }
+    .qv-value.ok { color: $oktx; } .qv-value.warn { color: $warntx; } .qv-value.hot { color: $hottx; }
+    .qv-chip { border-radius: 10px; padding: 1px 8px; font-size: 0.86em; font-weight: 500; }
+    .qv-chip.ok { background-color: $okbg; color: $oktx; }
+    .qv-chip.hot { background-color: $hotbg; color: $hottx; }
+    .qv-chip.plain { background-color: $raise; padding: 0 6px 0 4px; }
+    .qv-tile { border-radius: 8px; min-width: 28px; min-height: 28px; background-color: $raise; }
+    .qv-tile.small { border-radius: 6px; min-width: 22px; min-height: 22px; }
+    .qv-tile.claude { background-color: $claude; }
+    .qv-tile.antigravity, .qv-tile.gemini, .qv-tile.vertex { background-color: $blue; }
+    .qv-tile.kimi { background-color: #eaf1ff; }
+    .qv-tile.codex, .qv-tile.xai { background-color: $tile; color: $tilefg; }
+    .qv-alert-btn { padding: 0 3px; min-height: 24px; min-width: 24px; color: $warntx; }
+    .qv-alert-btn:hover { background-color: $warnbg; border-radius: 6px; }
+    .qv-pop-title { font-weight: 600; font-size: 0.92em; color: $warntx; }
+    .qv-pop-body { font-size: 0.88em; }
+    """
+    css_provider = Gtk.CssProvider()
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    def styled(widget, *classes):
+        for c in classes:
+            widget.get_style_context().add_class(c)
+        return widget
+
     class Theme:
         """system | light | dark. System follows GNOME's color-scheme live."""
 
@@ -1145,6 +1295,9 @@ def run_gui(start_panel=False, pin=False):
             sys_dark = self.gnome is not None and self.gnome.get_string("color-scheme") == "prefer-dark"
             dark = self.mode == "dark" or (self.mode == "system" and sys_dark)
             Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", dark)
+            pal.update(palettes[dark])
+            css = re.sub(r"\$(\w+)", lambda m: pal[m.group(1)], PANEL_CSS)
+            css_provider.load_from_data(css.encode())
 
     def open_dashboard(*_):
         Gio.AppInfo.launch_default_for_uri(get_base_url() + "/management.html", None)
@@ -1159,32 +1312,20 @@ def run_gui(start_panel=False, pin=False):
             pass
 
     class Panel(Gtk.Window):
-        CSS = b"""
-        .qv { border-radius: 6px; border: 1px solid alpha(@theme_fg_color, 0.18); }
-        .qv-acct { font-weight: 600; }
-        .qv-meta { opacity: 0.65; font-size: 0.9em; }
-        .qv-warn { color: #d97706; font-size: 0.88em; }
-        .qv-alert-btn { padding: 0 3px; min-height: 18px; min-width: 18px; color: #d97706; }
-        .qv-alert-btn:hover { background-color: alpha(#d97706, 0.14); border-radius: 4px; }
-        .qv-pop-title { font-weight: 600; font-size: 0.92em; color: #d97706; }
-        .qv-pop-body { font-size: 0.88em; }
-        .qv-pct { font-weight: 500; font-size: 0.9em; }
-        .qv-hair { background-color: alpha(@theme_fg_color, 0.12); min-height: 1px; }
-        .qv-badge { border-radius: 9px; padding: 0 6px 0 4px; font-size: 0.85em; font-weight: 600;
-                    background-color: alpha(@theme_fg_color, 0.10); }
-        """
-        W = 385
+        W = 420
+        SHADOW = 20  # transparent space around the panel for its own rounded shadow
 
         def __init__(self, tray):
             super().__init__(title="AI quota")
             self.tray = tray
             self._open_popovers = 0
+            self.expanded = None  # "provider:label" of the one account showing its details
+            self._collapse = None
             self.set_decorated(False)
             self.set_resizable(False)
             self.set_keep_above(True)
             self.set_skip_taskbar_hint(True)
             self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
-            self.set_default_size(self.W, -1)
             if not pin:
                 self.connect("focus-out-event", self._on_focus_out)
             self.connect(
@@ -1192,17 +1333,20 @@ def run_gui(start_panel=False, pin=False):
                 lambda w, e: (self.hide(), True)[1] if e.keyval == Gdk.KEY_Escape else False,
             )
             self.connect("delete-event", lambda w, e: (w.hide(), True)[1])
-            prov = Gtk.CssProvider()
-            prov.load_from_data(self.CSS)
-            Gtk.StyleContext.add_provider_for_screen(
-                self.get_screen(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-            )
             self.get_style_context().add_class("qv")
-            self.outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            self.outer.set_property("margin", 10)
+            self.outer = styled(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0), "qv-frame")
+            screen = self.get_screen()
+            self.pad = self.SHADOW if screen.is_composited() and screen.get_rgba_visual() else 0
+            if self.pad:
+                self.set_visual(screen.get_rgba_visual())
+                styled(self.outer, "floating")
+                self.outer.set_property("margin", self.pad)
+                self.connect("realize", self._own_shadow)
+                self.connect("size-allocate", self._click_through_shadow)
+            self.outer.set_size_request(self.W, -1)
             self.add(self.outer)
             self.connect("map", self._place)
-            self.cols = [Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in range(2)]
+            self.cols = [Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in range(4)]
 
         def _on_focus_out(self, *_):
             if self._open_popovers > 0:
@@ -1210,8 +1354,19 @@ def run_gui(start_panel=False, pin=False):
             self.hide()
             return False
 
+        def _own_shadow(self, *_):
+            # Declaring the shadow stops the window manager adding a square one behind the round corners.
+            self.get_window().set_shadow_width(self.pad, self.pad, self.pad, self.pad)
+
+        def _click_through_shadow(self, _w, alloc):
+            if self.get_window():
+                rect = cairo.RectangleInt(
+                    self.pad, self.pad, alloc.width - 2 * self.pad, alloc.height - 2 * self.pad
+                )
+                self.input_shape_combine_region(cairo.Region(rect))
+
         def _place(self, *_):
-            w = self.get_allocated_width() or self.W
+            w = (self.get_allocated_width() or self.W + 2 * self.pad) - 2 * self.pad
             mon = Gdk.Display.get_default().get_primary_monitor() or Gdk.Display.get_default().get_monitor(0)
             geo = mon.get_workarea()
             x = geo.x + geo.width - w - 8
@@ -1219,16 +1374,28 @@ def run_gui(start_panel=False, pin=False):
                 ok, _screen, area, _ = self.tray.status_icon.get_geometry()
                 if ok and area.width:
                     x = area.x + area.width // 2 - w // 2
-            self.move(max(geo.x, min(x, geo.x + geo.width - w - 4)), geo.y + 6)
+            self.move(max(geo.x, min(x, geo.x + geo.width - w - 4)) - self.pad, geo.y + 6 - self.pad)
 
         def render(self):
+            self._collapse = None
             for c in self.outer.get_children():
                 self.outer.remove(c)
-            for i, a in enumerate(self.tray.accounts):
-                if i:
-                    self.outer.pack_start(self._hair(), False, False, 7)
-                self.outer.pack_start(self._account(a), False, False, 0)
-            foot = Gtk.Box(spacing=6)
+            accounts = self.tray.accounts
+            for text, detail in expiring_resets(accounts):
+                self._add(self._expiry_notice(text, detail))
+            usage = [(a, account_usage(a)) for a in accounts]
+            shown = [(a, u) for a, u in usage if not a.get("disabled") and (u["main"] or a.get("error"))]
+            if shown:
+                self._add(self._summary(shown))
+            names = short_labels([a for a, _ in shown])
+            for prov in dict.fromkeys(a["provider"] for a, _ in shown):
+                group = [(a, u) for a, u in shown if a["provider"] == prov]
+                group.sort(key=lambda x: (not x[1]["ready"], x[1]["main"][1] if x[1]["main"] else 101))
+                self._add(self._group(prov, group, names))
+            other = [a for a, u in usage if not any(a is b for b, _ in shown)]
+            if other:
+                self._add(self._others(other))
+            foot = styled(Gtk.Box(spacing=2), "qv-foot")
             host = re.sub(r"^https?://", "", get_base_url())
             reqs = sum(int(a.get("recent_ok") or 0) for a in self.tray.accounts)
             req_part = f" · {reqs} reqs" if reqs else ""
@@ -1249,115 +1416,265 @@ def run_gui(start_panel=False, pin=False):
                 btn.set_tooltip_text(tip)
                 btn.connect("clicked", cb)
                 foot.pack_end(btn, False, False, 0)
-            self.outer.pack_start(self._hair(), False, False, 7)
-            self.outer.pack_start(foot, False, False, 0)
+            self._add(foot)
             self.outer.show_all()
 
-        def _hair(self):
-            h = Gtk.Box()
-            h.get_style_context().add_class("qv-hair")
-            return h
+        def _add(self, section):
+            if not self.outer.get_children():
+                styled(section, "qv-top")
+            self.outer.pack_start(section, False, False, 0)
 
-        def _account(self, a):
-            g = Gtk.Grid(column_spacing=10, row_spacing=5)
-            icon_key = "gemini" if a["provider"] == "gemini-cli" else a["provider"]
+        def _tile(self, provider, small=False):
+            key = "gemini" if provider == "gemini-cli" else provider
             theme = Gtk.IconTheme.get_default()
-            icon_name = f"qv-{icon_key}-symbolic" if theme.has_icon(f"qv-{icon_key}-symbolic") else "qv-proxy-symbolic"
-            logo = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
-            logo.set_tooltip_text(NAMES.get(a["provider"], a["provider"]))
-            g.attach(logo, 0, 0, 1, 1)
-            acct = Gtk.Label(label=a["label"], xalign=0, ellipsize=3)
-            acct.get_style_context().add_class("qv-acct")
-            head = Gtk.Box(spacing=6)
-            head.pack_start(acct, False, False, 0)
+            name = next((n for n in (f"qv-{key}", f"qv-{key}-symbolic") if theme.has_icon(n)), "qv-proxy-symbolic")
+            img = Gtk.Image.new_from_icon_name(name, Gtk.IconSize.MENU)
+            img.set_pixel_size(14 if small else 18)
+            tile = styled(Gtk.Box(valign=Gtk.Align.CENTER), "qv-tile", key, *(["small"] if small else []))
+            tile.set_center_widget(img)
+            return tile
+
+        def _expiry_notice(self, text, detail):
+            box = styled(Gtk.Box(spacing=10), "qv-notice")
+            box.pack_start(Gtk.Image.new_from_icon_name("dialog-warning-symbolic", Gtk.IconSize.MENU), False, False, 0)
+            lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            lines.pack_start(styled(Gtk.Label(label=text, xalign=0, ellipsize=3), "qv-strong"), False, False, 0)
+            lines.pack_start(Gtk.Label(label=detail, xalign=0, ellipsize=3), False, False, 0)
+            box.pack_start(lines, True, True, 0)
+            return box
+
+        def _summary(self, shown):
+            box = styled(Gtk.Box(spacing=12), "qv-sum")
+            ready = sum(1 for _, u in shown if u["ready"])
+            if all(a["provider"] == "proxy" for a, _ in shown):
+                title, sub = "Can't reach CLIProxyAPI", "Open the warning below for details"
+            else:
+                title = f"{ready} of {len(shown)} account{'s' if len(shown) != 1 else ''} ready"
+                back = min(((u["back_at"], a) for a, u in shown if u["back_at"]), key=lambda x: x[0], default=None)
+                sub = ""
+                if back:
+                    who = f"{NAMES.get(back[1]['provider'], back[1]['provider'])} {back[1]['label'].split('@')[0]}"
+                    sub = f"Next one back: {who}, {when(back[0].isoformat())[0]}"
+            lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+            lines.pack_start(styled(Gtk.Label(label=title, xalign=0), "qv-sum-title"), False, False, 0)
+            if sub:
+                lines.pack_start(styled(Gtk.Label(label=sub, xalign=0, ellipsize=3), "qv-meta"), False, False, 0)
+            box.pack_start(lines, True, True, 0)
+            if shown[0][0]["provider"] == "proxy":
+                return box
+            levels = [level(pct) for pct in sorted(u["main"][1] if u["main"] else 100 for _, u in shown)]
+            strip = Gtk.DrawingArea(valign=Gtk.Align.CENTER)
+            strip.set_size_request(13 * len(levels) - 4, 20)
+
+            def _draw_strip(_w, cr):
+                for i, lvl in enumerate(levels):
+                    cr.set_source_rgb(*rgb(pal[lvl][0]))
+                    cr.new_sub_path()
+                    cr.arc(i * 13 + 4.5, 4.5, 4.5, 3.1416, 6.2832)
+                    cr.arc(i * 13 + 4.5, 15.5, 4.5, 0, 3.1416)
+                    cr.close_path()
+                    cr.fill()
+
+            strip.connect("draw", _draw_strip)
+            box.pack_end(strip, False, False, 0)
+            return box
+
+        def _group(self, provider, group, names):
+            box = styled(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2), "qv-group")
+            head = styled(Gtk.Box(spacing=10), "qv-group-head")
+            head.pack_start(self._tile(provider), False, False, 0)
+            title = NAMES.get(provider, provider)
+            head.pack_start(styled(Gtk.Label(label=title, xalign=0), "qv-strong"), True, True, 0)
+            if provider != "proxy":
+                ready = sum(1 for _, u in group if u["ready"])
+                chip = Gtk.Label(label=f"{ready} of {len(group)} ready", valign=Gtk.Align.CENTER)
+                head.pack_end(styled(chip, "qv-chip", "ok" if ready else "hot"), False, False, 0)
+            box.pack_start(head, False, False, 0)
+            for a, u in group:
+                box.pack_start(self._account(a, u, names[a["label"]]), False, False, 0)
+            return box
+
+        def _account(self, a, u, name):
+            row = styled(Gtk.Box(spacing=10), "qv-row")
+            row.set_size_request(-1, 28)
+
+            who = Gtk.Box(spacing=5)
+            lab = Gtk.Label(label=name, xalign=0, ellipsize=3, max_width_chars=18)
+            who.pack_start(styled(lab, "qv-name"), False, False, 0)
             if (a.get("resets") or 0) > 0:
-                badge = Gtk.Box(spacing=3, valign=Gtk.Align.CENTER)
-                badge.get_style_context().add_class("qv-badge")
-                badge.pack_start(Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU), False, False, 0)
-                badge.pack_start(Gtk.Label(label=str(a["resets"])), False, False, 0)
-                tip = f"{a['resets']} manual reset{'s' if a['resets'] != 1 else ''} available"
-                if a.get("resets_expire"):
-                    tip += f" · first expires {a['resets_expire']}"
-                if a.get("resets_details"):
-                    tip += "\n" + "\n".join(a["resets_details"])
-                badge.set_tooltip_text(tip)
-                head.pack_start(badge, False, False, 0)
-            issues = []
-            if a.get("error"):
-                issues.append(format_error_message(a["error"]))
-            for cd in a.get("cooldowns") or []:
-                issues.append(format_cooldown_line(cd))
+                who.pack_start(self._resets_badge(a), False, False, 0)
+            issues = [format_error_message(a["error"])] if a.get("error") else []
+            issues += [format_cooldown_line(cd) for cd in a.get("cooldowns") or []]
             if issues:
-                alert_btn = Gtk.Button.new_from_icon_name("dialog-warning-symbolic", Gtk.IconSize.MENU)
-                alert_btn.set_relief(Gtk.ReliefStyle.NONE)
-                alert_btn.set_valign(Gtk.Align.CENTER)
-                alert_btn.get_style_context().add_class("qv-alert-btn")
-                alert_btn.set_tooltip_text("Click to inspect status / cooldown details")
+                who.pack_start(self._alert_button(a, issues), False, False, 0)
+            self.cols[0].add_widget(who)
+            row.pack_start(who, False, False, 0)
 
-                def _show_issues(btn, lines=issues, title=f"{NAMES.get(a['provider'], a['provider'])} · {a['label']}"):
-                    pop = Gtk.Popover.new(btn)
-                    pop.set_position(Gtk.PositionType.BOTTOM)
-                    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                    box.set_property("margin", 10)
-                    hdr = Gtk.Label(label=title, xalign=0)
-                    hdr.get_style_context().add_class("qv-pop-title")
-                    box.pack_start(hdr, False, False, 0)
-                    for line in lines:
-                        lbl = Gtk.Label(label=line, xalign=0, wrap=True)
-                        lbl.set_max_width_chars(44)
-                        lbl.set_selectable(True)
-                        lbl.get_style_context().add_class("qv-pop-body")
-                        box.pack_start(lbl, False, False, 0)
-                    pop.add(box)
-                    self._open_popovers += 1
-                    pop.connect("closed", lambda *_: setattr(self, "_open_popovers", max(0, self._open_popovers - 1)))
-                    box.show_all()
-                    pop.popup()
+            main, second = u["main"], u["second"]
+            bars = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.CENTER)
+            for r, h in ((main, 7), (second, 4)):
+                if r:
+                    bars.pack_start(self._bar(r[1], h), False, False, 0)
+            row.pack_start(bars, True, True, 0)
 
-                alert_btn.connect("clicked", _show_issues)
-                head.pack_start(alert_btn, False, False, 0)
-            g.attach(head, 1, 0, 2, 1)
-            if a["plan"]:
-                plan = Gtk.Label(label=format_plan(a["plan"]), xalign=1)
-                plan.get_style_context().add_class("qv-meta")
-                g.attach(plan, 3, 0, 1, 1)
-            row = 1
-            for label, pct, reset, note in a["rows"]:
-                name = Gtk.Label(label=label, xalign=0, ellipsize=3)
-                name.get_style_context().add_class("qv-meta")
-                details = (a.get("row_details") or {}).get(label)
-                if details:
-                    tip_lines = [
-                        f"{m['name']}: {m['used_percent']:.0f}%"
-                        + (f" ({when(m.get('reset_at'))[0]})" if m.get("reset_at") else "")
-                        for m in details
-                    ]
-                    name.set_tooltip_text("\n".join(tip_lines))
-                self.cols[0].add_widget(name)
-                g.attach(name, 1, row, 1, 1)
-                bar = Gtk.DrawingArea(hexpand=True, valign=Gtk.Align.CENTER)
-                bar.set_size_request(120, 5)
-                bar.connect("draw", lambda w, cr, p=pct: draw_bar(cr, 0, 0, w.get_allocated_width(), 5, p))
-                if details:
-                    bar.set_tooltip_text(name.get_tooltip_text())
-                g.attach(bar, 2, row, 1, 1)
-                rel, _ = when(reset)
-                right = f"{pct:.0f}%" if pct is not None else "–"
-                tail = rel or note
-                lab = Gtk.Label(xalign=1)
-                lab.get_style_context().add_class("qv-pct")
-                self.cols[1].add_widget(lab)
-                lab.set_markup(
-                    GLib.markup_escape_text(right)
-                    + (
-                        f"  <span alpha='62%' weight='normal'>{GLib.markup_escape_text(tail)}</span>"
-                        if tail
-                        else ""
-                    )
-                )
-                g.attach(lab, 3, row, 1, 1)
-                row += 1
-            return g
+            if main:
+                text, lvl = ("Full" if main[1] >= 100 else f"{main[1]:.0f}%"), level(main[1])
+            else:
+                text, lvl = "Error", "hot"
+            value = styled(Gtk.Label(label=text, xalign=1), "qv-value", lvl)
+            rel = when(main[2])[0].removeprefix("in ") if main else ""
+            reset = styled(Gtk.Label(label=rel, xalign=1), "qv-meta")
+            self.cols[1].add_widget(value)
+            self.cols[2].add_widget(reset)
+            row.pack_start(value, False, False, 0)
+            row.pack_start(reset, False, False, 0)
+            if not a["rows"]:
+                spacer = Gtk.Box()
+                self.cols[3].add_widget(spacer)
+                row.pack_start(spacer, False, False, 0)
+                row.set_tooltip_text(a["label"])
+                return row
+            return self._expandable(a, row)
+
+        def _bar(self, pct, height):
+            bar = Gtk.DrawingArea(valign=Gtk.Align.CENTER)
+            bar.set_size_request(110, height)
+            bar.connect("draw", lambda w, cr: draw_bar(cr, 0, 0, w.get_allocated_width(), height, pct))
+            return bar
+
+        def _expandable(self, a, row):
+            """Make a row open its details on click; the arrow button does the same from the keyboard."""
+            key = f"{a['provider']}:{a['label']}"
+            arrow = styled(Gtk.Button(relief=Gtk.ReliefStyle.NONE, valign=Gtk.Align.CENTER), "qv-expand")
+            self.cols[3].add_widget(arrow)
+            row.pack_start(arrow, False, False, 0)
+            details = self._details(a)
+            details.show_all()
+            details.set_no_show_all(True)
+
+            def _set_open(is_open):
+                details.set_visible(is_open)
+                icon = "pan-down-symbolic" if is_open else "pan-end-symbolic"
+                arrow.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU))
+                arrow.get_accessible().set_name(f"{'Hide' if is_open else 'Show'} limits for {a['label']}")
+                if is_open:
+                    self._collapse = lambda: _set_open(False)
+
+            def _toggle(*_):
+                is_open = self.expanded != key
+                if self._collapse:
+                    self._collapse()
+                    self._collapse = None
+                self.expanded = key if is_open else None
+                _set_open(is_open)
+                return True
+
+            def _hover(w, event, on):
+                if event.detail != Gdk.NotifyType.INFERIOR:  # ignore moves onto the row's own buttons
+                    if on:
+                        w.set_state_flags(Gtk.StateFlags.PRELIGHT, False)
+                    else:
+                        w.unset_state_flags(Gtk.StateFlags.PRELIGHT)
+
+            _set_open(self.expanded == key)
+            arrow.connect("clicked", _toggle)
+            click = styled(Gtk.EventBox(), "qv-click")
+            click.add(row)
+            click.set_tooltip_text(a["label"])
+            # Releases on the row's own buttons bubble up here too; only react to the row itself.
+            click.connect(
+                "button-release-event",
+                lambda w, e: _toggle() if e.button == 1 and e.window == w.get_window() else False,
+            )
+            click.connect("enter-notify-event", _hover, True)
+            click.connect("leave-notify-event", _hover, False)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            box.pack_start(click, False, False, 0)
+            box.pack_start(details, False, False, 0)
+            return box
+
+        def _details(self, a):
+            """Every limit by name, with its own bar, percentage and reset time."""
+            grid = styled(Gtk.Grid(column_spacing=10, row_spacing=6), "qv-details")
+            who = " · ".join(x for x in (a["label"], format_plan(a["plan"])) if x)
+            grid.attach(styled(Gtk.Label(label=who, xalign=0, ellipsize=3), "qv-meta"), 0, 0, 4, 1)
+            for i, (label, pct, reset, note) in enumerate(a["rows"], 1):
+                text = label
+                if a["provider"] in ("claude", "codex") and label in ("5 hours", "7 days"):
+                    text = f"{label}, all models"
+                name = styled(Gtk.Label(label=text, xalign=0, ellipsize=3, max_width_chars=20), "qv-name")
+                models = (a.get("row_details") or {}).get(label)
+                if models:
+                    name.set_tooltip_text("\n".join(f"{m['name']}: {m['used_percent']:.0f}%" for m in models))
+                grid.attach(name, 0, i, 1, 1)
+                rel, local = when(reset)
+                if pct is None:
+                    grid.attach(styled(Gtk.Label(label=note, xalign=1), "qv-meta"), 1, i, 3, 1)
+                    continue
+                bar = self._bar(pct, 6)
+                bar.set_hexpand(True)
+                bar.set_size_request(60, 6)
+                grid.attach(bar, 1, i, 1, 1)
+                grid.attach(styled(Gtk.Label(label=f"{pct:.0f}%", xalign=1), "qv-value", level(pct)), 2, i, 1, 1)
+                ends = f"{rel} · {local}" if rel else "not started" if pct == 0 else note
+                grid.attach(styled(Gtk.Label(label=ends, xalign=1), "qv-meta"), 3, i, 1, 1)
+            return grid
+
+        def _resets_badge(self, a):
+            badge = styled(Gtk.Box(spacing=3, valign=Gtk.Align.CENTER), "qv-chip", "plain")
+            icon = Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU)
+            icon.set_pixel_size(12)
+            badge.pack_start(icon, False, False, 0)
+            badge.pack_start(Gtk.Label(label=str(a["resets"])), False, False, 0)
+            tip = f"{a['resets']} manual reset{'s' if a['resets'] != 1 else ''} available"
+            if a.get("resets_expire"):
+                tip += f" · first expires {a['resets_expire']}"
+            if a.get("resets_details"):
+                tip += "\n" + "\n".join(a["resets_details"])
+            badge.set_tooltip_text(tip)
+            return badge
+
+        def _alert_button(self, a, issues):
+            alert_btn = Gtk.Button.new_from_icon_name("dialog-warning-symbolic", Gtk.IconSize.MENU)
+            alert_btn.set_relief(Gtk.ReliefStyle.NONE)
+            alert_btn.set_valign(Gtk.Align.CENTER)
+            styled(alert_btn, "qv-alert-btn")
+            alert_btn.set_tooltip_text("Click to inspect status / cooldown details")
+
+            def _show_issues(btn):
+                pop = Gtk.Popover.new(btn)
+                pop.set_position(Gtk.PositionType.BOTTOM)
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                box.set_property("margin", 10)
+                title = f"{NAMES.get(a['provider'], a['provider'])} · {a['label']}"
+                box.pack_start(styled(Gtk.Label(label=title, xalign=0), "qv-pop-title"), False, False, 0)
+                for line in issues:
+                    lbl = Gtk.Label(label=line, xalign=0, wrap=True)
+                    lbl.set_max_width_chars(44)
+                    lbl.set_selectable(True)
+                    box.pack_start(styled(lbl, "qv-pop-body"), False, False, 0)
+                pop.add(box)
+                self._open_popovers += 1
+                pop.connect("closed", lambda *_: setattr(self, "_open_popovers", max(0, self._open_popovers - 1)))
+                box.show_all()
+                pop.popup()
+
+            alert_btn.connect("clicked", _show_issues)
+            return alert_btn
+
+        def _others(self, accounts):
+            """Accounts with nothing to meter (disabled, pay as you go, no limit), two per line."""
+            grid = styled(Gtk.Grid(column_spacing=16, row_spacing=6), "qv-other")
+            for i, a in enumerate(accounts):
+                item = Gtk.Box(spacing=8)
+                item.pack_start(self._tile(a["provider"], small=True), False, False, 0)
+                note = "off" if a.get("disabled") else next((r[3] or r[0] for r in a["rows"]), a.get("status", ""))
+                text = f"{NAMES.get(a['provider'], a['provider'])}, {note}"
+                lab = Gtk.Label(label=text, xalign=0, ellipsize=3, max_width_chars=26)
+                item.pack_start(styled(lab, "qv-meta"), False, False, 0)
+                item.set_tooltip_text(a["label"])
+                grid.attach(item, i % 2, i // 2, 1, 1)
+            return grid
 
     class Tray:
         def __init__(self):
