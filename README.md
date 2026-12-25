@@ -4,7 +4,7 @@
 
 A lightweight desktop tray applet and CLI/JSON quota viewer for [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) that works against **any stock CLIProxyAPI instance** — local or remote (Docker, Swarm, Tailscale) — **without installing a server-side plugin**.
 
-![cpa-quota-view preview](docs/preview.svg)
+![cpa-quota-view preview](docs/preview.png)
 
 ## How It Works Without a Plugin
 
@@ -58,6 +58,8 @@ CLIProxyAPI /v0/management
   - Instant startup from disk cache (`~/.cache/quota-view/snapshot.json`).
   - Inline active cooldown & account error warnings.
   - Optional debounced desktop notifications via `notify-send` (off by default; toggleable from the tray right-click menu) on threshold crossings (`80%`, `100%`), account errors, and quota resets.
+  - Accounts grouped by provider; click a row to see each limit by name with its percentage and reset time.
+  - Notice at the top of the panel when unused manual resets (Claude, Codex) are within 24 hours of expiring.
 - **Headless CLI & status-bar modes** (zero GTK required):
   - `--print`, `--json`, `--short`, `--waybar`, `--watch [SECS]`, `--provider`, `--cached` / `--max-age`, and `--fail-above <PCT>` (exit code `2` for cron/CI alerts).
 
@@ -126,7 +128,7 @@ Requires Python 3 and (for the tray GUI) `python3-gi`, `python3-cairo`, `gir1.2-
 ./install.sh
 ```
 
-This installs the symbolic provider icons (`icons/qv-*-symbolic.svg`), the `.desktop` launcher, and enables `quota-view.service` as a user systemd unit.
+This installs the provider icons (`icons/qv-*.svg`), the `.desktop` launcher, and enables `quota-view.service` as a user systemd unit.
 
 ## Tests
 
